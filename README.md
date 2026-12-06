@@ -482,6 +482,8 @@ How many designs a card returns per hour, how `--num_designs` and `--devices` mo
 
 ## Embeddings
 
+This fork also supports [nanoPLM dense and MoE embeddings with a local checkpoint](docs/nanoplm-embeddings.md).
+
 ### Protein Embeddings (ESMC)
 
 Turn protein sequences into ESMC language-model embeddings on-device (no
