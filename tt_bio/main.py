@@ -212,7 +212,8 @@ def _upstream_search_options(f):
 # Single source of truth for the other two model-choice CLI surfaces (`embed`,
 # `saprot`), for the same reason: anything that needs "every model we ship"
 # (perf gate coverage, docs, future audits) should import these instead of
-# re-typing the list.
+# re-typing the list. The local nanoPLM adapter requires external code and
+# weights, so it is only offered by the CLI, outside the worker/weight registry.
 EMBED_MODELS = ("esmc-300m", "esmc-600m", "esmc-6b")
 SAPROT_MODELS = ("saprot-35m", "saprot-650m", "saprot-1.3b")
 
@@ -4741,9 +4742,13 @@ def _dispatch_embed_to_controller(controller_url: str, sequences: dict, *, model
 
 @cli.command("embed")
 @click.argument("data")
-@click.option("--model", type=click.Choice(list(EMBED_MODELS)),
+@click.option("--model", type=click.Choice([*EMBED_MODELS, "nanoplm"]),
               default="esmc-600m", show_default=True,
-              help="ESMC protein-LM variant (sequence embeddings via the LM trunk alone).")
+              help="Protein embedding model. nanoPLM requires a local checkpoint and backend.")
+@click.option("--checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              help="Local nanoPLM checkpoint directory.")
+@click.option("--variant", type=click.Choice(["dense", "moe"]),
+              help="nanoPLM encoder variant (default: dense).")
 @click.option("--out_dir", default="./embeddings", show_default=True)
 @click.option("--format", "out_format", type=click.Choice(["npz", "parquet"]),
               default="npz", show_default=True,
@@ -4755,8 +4760,8 @@ def _dispatch_embed_to_controller(controller_url: str, sequences: dict, *, model
               help="Also write per-residue sequence-head logits (esmc-300m/600m only).")
 @click.option("--fast", is_flag=True,
               help="Use block-fp8 weights (faster, slightly lower precision).")
-@click.option("--batch_size", default=8, show_default=True,
-              help="Sequences per device forward (300M/600M). Larger values amortise "
+@click.option("--batch_size", type=click.IntRange(min=1), default=None,
+              help="Sequences per device forward (default: ESMC 8, nanoPLM 1). On ESMC, larger values amortise "
                    "compile/dispatch over more sequences. Padding is masked, so a "
                    "sequence's embedding does not depend on what it shares a batch with, "
                    "but the batch's bucketed length does set the bf16 reduction order: a "
@@ -4779,13 +4784,13 @@ def _dispatch_embed_to_controller(controller_url: str, sequences: dict, *, model
                    "Requires --controller.")
 @torch.no_grad()
 def embed_cmd(data, model, out_dir, out_format, pool, return_logits, fast, batch_size, devices,
-              controller, owner):
-    """Compute ESMC protein-language-model embeddings for protein sequences.
+              controller, owner, checkpoint=None, variant=None):
+    """Compute protein-language-model embeddings for protein sequences.
 
     DATA is a FASTA file, a directory of them, a YAML file (a flat
     ``{id: sequence}`` mapping), or a single bare protein sequence string.
-    Runs the ESMC LM trunk alone (no folding head, no MSA) on this machine's
-    TT device and writes per-residue and pooled embeddings.
+    Runs the selected encoder on Tenstorrent and writes per-residue and pooled
+    embeddings. nanoPLM uses one Slurm-allocated chip.
 
     \b
     Output (--out_dir, default ./embeddings):
@@ -4793,6 +4798,30 @@ def embed_cmd(data, model, out_dir, out_format, pool, return_logits, fast, batch
         embeddings.parquet  # pooled vectors, one row per sequence (--format parquet)
         manifest.json       # model/pool/shapes/dtype + which file holds each sequence
     """
+    if model == "nanoplm":
+        from tt_bio import nanoplm
+
+        if checkpoint is None:
+            raise click.UsageError("--model nanoplm requires --checkpoint DIRECTORY")
+        unsupported = [name for name, enabled in (
+            ("--fast", fast), ("--logits", return_logits), ("--pool (use mean)", pool != "mean"),
+            ("--devices", devices is not None), ("--controller", controller is not None),
+            ("--owner", owner is not None),
+        ) if enabled]
+        if unsupported:
+            raise click.UsageError(f"Unsupported option for nanoPLM: {', '.join(unsupported)}")
+        out = Path(out_dir).expanduser()
+        try:
+            count, width = nanoplm.run(data, checkpoint=checkpoint, variant=variant or "dense",
+                                       batch_size=batch_size or 1, out=out, out_format=out_format)
+        except (ValueError, OSError, ImportError, RuntimeError) as error:
+            raise click.ClickException(str(error)) from error
+        click.echo(f"Done — {count} sequence(s), d_model={width} → {out} (see manifest.json)")
+        return
+
+    if checkpoint is not None or variant is not None:
+        raise click.UsageError("--checkpoint and --variant apply only to --model nanoplm")
+    batch_size = batch_size or 8
     # Before _require_ttnn and before any device open: esmc-6b has a measured DRAM ceiling
     # (its 6B weights nearly fill the chip), so an oversized sequence is refused here rather
     # than OOMing after the weights are resident.
