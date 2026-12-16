@@ -1,73 +1,81 @@
-# nanoPLM embeddings with a local checkpoint
+# nanoPLM embeddings
 
-This fork adds `tt-bio embed --model nanoplm` for the dense and
-mixture-of-experts (MoE) encoders on one Blackhole chip. You supply an
-authorized local checkpoint and a separate checkout of the TT-NN backend.
-The backend stays in its own repository with its original commits, authors
-and pull requests. The checkpoints are private and must be obtained separately.
+Use `tt-bio embed --model nanoplm` to get one vector per amino acid and a
+mean vector for each sequence. Choose the dense encoder or the mixture-of-experts
+(MoE) encoder. Both require a separate nanoPLM TT-NN backend and an authorized
+local copy of the matching private checkpoint.
 
 ## Set up the environment
 
-Use the backend's Blackhole runtime in a dedicated Python 3.12 environment.
-Its hardware runs used TT-NN 0.81.1, PyTorch 2.5.1+cpu and NumPy 1.26.4.
-TT-Bio's standard `tenstorrent` extra selects TT-NN 0.68.0. Keep the
-backend's version for these runs. The commands below install this fork from
-its root into an environment that already has the TT-Bio host dependencies.
-[Package dependencies](../pyproject.toml)
+Use a dedicated Python 3.12 environment with the backend's TT-NN 0.81.1 runtime
+and [TT-Bio's host dependencies](../pyproject.toml). The standard
+`tenstorrent` extra pins a different TT-NN version. From the TT-Bio source
+directory, install the CLI into this environment with the existing dependencies.
 
 ```bash
 python -m pip install --no-deps -e .
-export NANOPLM_BACKEND=/absolute/path/to/your/backend-checkout
+```
+
+Run the following steps in a dedicated shell on a Slurm compute node with one
+allocated Blackhole chip (`--gres=gpu:1`). Activate the environment and use
+the device visibility set by Slurm. Point `NANOPLM_BACKEND` at the root of
+your authorized backend checkout. It must include `scripts/runtime`,
+`tt_nanoplm/ttbio.py` and, for MoE, `tt_nanoplm/moe_model.py`.
+
+Set these variables once in the nanoPLM shell. The last export keeps the
+backend's original TT-Metal headers for this session.
+
+```bash
+export NANOPLM_BACKEND=/path/to/nanoplm_backend
 export PYTHONPATH="$NANOPLM_BACKEND${PYTHONPATH:+:$PYTHONPATH}"
-python -c 'from importlib.metadata import version; print(version("ttnn"))'
+export TT_BIO_BH_DRAM_READ_SPLIT=0
 tt-bio embed --help
 ```
 
-Use a backend revision that includes `tt_nanoplm.ttbio` and, for MoE,
-`tt_nanoplm.moe_model`. Keep your checkpoint directories outside both Git
-checkouts. Each must contain its matching `model_config.yaml` and
-`pytorch_model.bin`. The loader reads both locally.
+## Embed a FASTA file
 
-## Run dense or MoE
-
-Run inside a one-chip Slurm compute step with the scheduler's native device
-visibility. Use the backend's per-job compiler-cache setup.
-Keep that cache for the measurement series, then verify the saved outputs
-before cleaning the temporary job directory. Set `DENSE_CHECKPOINT` and
-`MOE_CHECKPOINT` to the corresponding local directories. Choose a new or
-empty output directory outside either checkpoint. The commands disable
-TT-Bio's Blackhole DRAM-read patch so kernels use the backend's original
-TT-Metal headers.
+Use your own `proteins.fasta` or create a short example in a fresh working
+directory.
 
 ```bash
-TT_BIO_BH_DRAM_READ_SPLIT=0 tt-bio embed proteins.fasta --model nanoplm --variant dense \
-  --checkpoint "$DENSE_CHECKPOINT" --batch_size 1 --out_dir dense_embeddings
-
-TT_BIO_BH_DRAM_READ_SPLIT=0 tt-bio embed proteins.fasta --model nanoplm --variant moe \
-  --checkpoint "$MOE_CHECKPOINT" --batch_size 1 --out_dir moe_embeddings
+printf '>example\nACDEFGHIK\n' > proteins.fasta
 ```
 
-Dense is the default variant and uses BF16 projections. MoE uses FP32
-non-expert projections and BF16 expert weights. Both use nanoPLM's tokenizer.
-The default NPZ output contains a float32 `per_residue` array with one row per
-input residue and a float32 `pooled` vector, the mean of those rows. Padding
-and special tokens are excluded. Use `--format parquet` for one pooled
-vector per sequence. Each output directory includes a `manifest.json`.
+Run the command for your checkpoint. Replace the sample path with a directory
+containing `model_config.yaml` and `pytorch_model.bin`. Keep checkpoints outside
+the source trees and choose a new or empty output directory outside the
+checkpoint directory.
 
-## What remains before an upstream release
+```bash
+tt-bio embed proteins.fasta --model nanoplm --variant dense \
+  --checkpoint /path/to/dense_checkpoint --out_dir dense_embeddings
 
-The backend has separate Blackhole regression results for dense and MoE.
-To validate this entry point, run both commands with real checkpoints and
-compare their per-residue and pooled arrays to the same-checkpoint PyTorch
-reference on identical sequences, including mixed-length batches. Record the
-software revisions, precisions, checkpoint identity and input fixture used.
-For each module, the porting guide calls for a Pearson correlation above 0.98
-and a relative L2 bound. Measure capacity and warmed throughput on the target board.
-[Porting guide](porting-a-model.md) · [Bring-up checklist](model-bringup-checklist.md)
+tt-bio embed proteins.fasta --model nanoplm --variant moe \
+  --checkpoint /path/to/moe_checkpoint --out_dir moe_embeddings
+```
 
-Upstream inclusion requires publicly downloadable weights with clear usage
-terms and a comparison with ESMC on several standard embedding benchmarks.
-For example, the models can be compared on secondary-structure prediction
-and contact prediction using the same datasets, splits, readouts and metrics.
-These task scores answer a different question from the device-to-PyTorch
-comparison for each nanoPLM checkpoint. [ESMC embedding parity](esmc-embeddings-parity.md)
+The default variant is `dense` and the default batch size is one sequence.
+Dense uses BF16 projections. MoE uses FP32 projections outside the experts
+and BF16 expert weights.
+
+## Read the embeddings
+
+The output directory contains `manifest.json` and an NPZ file for each FASTA
+ID. For the example above, open `dense_embeddings/example.npz` or use
+`moe_embeddings/example.npz` for MoE.
+
+```python
+import numpy as np
+
+with np.load("dense_embeddings/example.npz") as embedding:
+    print(embedding["per_residue"].shape)  # (9, embedding width)
+    print(embedding["pooled"].shape)       # (embedding width,)
+```
+
+Both arrays use float32. Each row of `per_residue` corresponds to one input
+residue in sequence order. The `pooled` vector is the mean of those rows,
+excluding special tokens and padding. For one pooled vector per sequence,
+add `--format parquet` to write `embeddings.parquet`.
+
+Both CLI variants have been tested on CPU with synthetic weights. Validation
+of the CLI with the private checkpoints on Blackhole is pending.

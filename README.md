@@ -14,8 +14,6 @@ TT-Bio runs biomolecular structure prediction, protein design and protein langua
 Tenstorrent Blackhole and Wormhole hardware, on one card or many (a QuietBox has 4 cards, a Galaxy
 server 32).
 
-This fork adds **nanoPLM embeddings**. Both CLI paths have been tested with synthetic weights on CPU. Validation with the private checkpoints on Blackhole is pending. [Run the dense or MoE encoder](#nanoplm-embeddings-dense-and-moe)
-
 Each release scores every model against its official reference implementation on the same input,
 and a check passes inside that reference's own run-to-run noise. Boltz-2 and OpenFold3 miss on some
 inputs run without an MSA or templates, ESMFold2-Fast's confidence score at 512 residues is being
@@ -49,7 +47,7 @@ Each runs as `tt-bio <command> --model <name>`:
 | [PXDesign](https://github.com/bytedance/PXDesign) | Binder backbones against a target structure | [`design`](#design) | `pxdesign` |
 | [DiffDock-L](https://github.com/gcorso/DiffDock) | Places a small molecule in a receptor and ranks the poses | [`dock`](#docking) | `diffdock` |
 | ESMC | Protein language model embeddings | [`embed`](#protein-embeddings-esmc) | `esmc-300m`, `esmc-600m`, `esmc-6b` |
-| nanoPLM (dense and MoE, this fork) | Per-residue and mean-pooled protein embeddings from a local checkpoint | [`embed`](#nanoplm-embeddings-dense-and-moe) | `nanoplm` |
+| nanoPLM | Protein embeddings from dense and mixture-of-experts encoders | [`embed`](#protein-embeddings-nanoplm) | `nanoplm` |
 | SaProt | Structure-aware embeddings, variant-effect scoring | [`saprot`](#structure-aware-protein-embeddings-saprot) | `saprot-35m`, `saprot-650m`, `saprot-1.3b` |
 | Nesso-1 | Protein-ligand binding affinity without a structure | [`affinity`](#binding-affinity-without-a-structure-nesso-1) | `nesso1` |
 
@@ -57,8 +55,6 @@ Several machines each run their own controller, and a scheduler of your choice s
 between them: [Running tt-bio on many machines](#running-tt-bio-on-many-machines).
 
 ## Installation
-
-For nanoPLM, follow the [fork installation and embedding example](#nanoplm-embeddings-dense-and-moe). Its backend uses TT-NN 0.81.1.
 
 Create a Python virtual environment with Python 3.10 or 3.12, install with the Tenstorrent extra, then install the matching Tenstorrent system dependencies.
 
@@ -487,43 +483,6 @@ How many designs a card returns per hour, how `--num_designs` and `--devices` mo
 
 ## Embeddings
 
-### nanoPLM embeddings (dense and MoE)
-
-Use the dense or mixture-of-experts (MoE) encoder to create one vector per amino acid and a mean vector for each sequence. You need authorized access to the matching private checkpoint and a separate nanoPLM backend checkout.
-
-Start in the backend's Python 3.12 environment with TT-NN 0.81.1 and TT-Bio's host dependencies installed. Install this fork's feature branch and set `NANOPLM_BACKEND` to your backend checkout. [Environment setup](docs/nanoplm-embeddings.md#set-up-the-environment)
-
-```bash
-git clone --branch feature/nanoplm-embeddings https://github.com/tmaringgele/tt-bio.git tt_bio_nanoplm
-python -m pip install --no-deps -e ./tt_bio_nanoplm
-export NANOPLM_BACKEND=/path/to/nanoplm_backend
-export PYTHONPATH="$NANOPLM_BACKEND${PYTHONPATH:+:$PYTHONPATH}"
-```
-
-Inside a Slurm compute step with one allocated Blackhole chip, create the example FASTA and run either encoder. Replace its checkpoint path with the directory containing `model_config.yaml` and `pytorch_model.bin`. Use a new or empty output directory for each run.
-
-```bash
-printf '>example\nACDEFGHIK\n' > nanoplm_example.fasta
-
-TT_BIO_BH_DRAM_READ_SPLIT=0 tt-bio embed nanoplm_example.fasta --model nanoplm --variant dense \
-  --checkpoint /path/to/dense_checkpoint --out_dir dense_embeddings
-
-TT_BIO_BH_DRAM_READ_SPLIT=0 tt-bio embed nanoplm_example.fasta --model nanoplm --variant moe \
-  --checkpoint /path/to/moe_checkpoint --out_dir moe_embeddings
-```
-
-Each run writes `manifest.json` and one `<FASTA_ID>.npz` per sequence in its output directory. For the dense example, inspect the nine residue vectors and their mean with NumPy (use `moe_embeddings` for MoE).
-
-```python
-import numpy as np
-
-with np.load("dense_embeddings/example.npz") as embedding:
-    print(embedding["per_residue"].shape)  # (9, embedding width)
-    print(embedding["pooled"].shape)       # (embedding width,)
-```
-
-For pooled vectors only, add `--format parquet` to write `embeddings.parquet`, one row per sequence.
-
 ### Protein Embeddings (ESMC)
 
 Turn protein sequences into ESMC language-model embeddings on-device (no
@@ -587,6 +546,24 @@ emb.pooled        # [d_model] float32
 # Shard a large set across cards (data-parallel, order preserved):
 embs = esmc.embed(sequences, model="esmc-600m", devices=[0, 1, 2, 3])
 ```
+
+### Protein Embeddings (nanoPLM)
+
+[Set up the nanoPLM backend](docs/nanoplm-embeddings.md) on one Slurm-allocated
+Blackhole chip. Choose the dense or mixture-of-experts (MoE) encoder and
+point `--checkpoint` at its local checkpoint directory.
+
+```bash
+tt-bio embed proteins.fasta --model nanoplm --variant dense \
+  --checkpoint /path/to/dense_checkpoint --out_dir dense_embeddings
+
+tt-bio embed proteins.fasta --model nanoplm --variant moe \
+  --checkpoint /path/to/moe_checkpoint --out_dir moe_embeddings
+```
+
+Each `<id>.npz` contains the residue vectors (`per_residue`) and their mean
+(`pooled`). `manifest.json` maps sequence IDs to files. Use `--format parquet`
+for pooled vectors only.
 
 ### Structure-Aware Protein Embeddings (SaProt)
 
@@ -871,9 +848,8 @@ For affinity targets, the same `results.json` entry also contains:
 
 ### Weights
 
-nanoPLM reads the private checkpoint directory you pass to `--checkpoint`. [nanoPLM setup and example](#nanoplm-embeddings-dense-and-moe)
-
-TT-Bio fetches downloadable weights on first use. The commands below inspect the catalog or prefetch available weights.
+Weights download on first use, so nothing here is required. `tt-bio weights` is for when
+you want to see or move them:
 
 ```bash
 tt-bio preflight protenix-v1         # can this machine run it right now?
